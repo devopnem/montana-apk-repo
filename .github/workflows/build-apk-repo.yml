@@ -1,0 +1,98 @@
+name: Build Moto G5S (montana) APK Repo
+
+on:
+  workflow_dispatch:
+    inputs:
+      pmaports_branch:
+        description: "Branch in learner8094/pmaports to build"
+        default: "montana-wave1"
+        required: true
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space for kernel build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install host prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 openssl git qemu-user-static binfmt-support
+
+      - name: Clone Nura pmbootstrap and montana pmaports
+        run: |
+          git clone --depth=1 https://gitlab.nura.eco/nura/pmbootstrap.git "$GITHUB_WORKSPACE/pmbootstrap"
+          git clone --depth=1 -b "${{ inputs.pmaports_branch || 'montana-wave1' }}" \
+            https://gitlab.nura.eco/learner8094/pmaports.git "$GITHUB_WORKSPACE/pmaports"
+
+      - name: Configure pmbootstrap and persistent abuild signing key
+        env:
+          ABUILD_PRIVKEY: ${{ secrets.ABUILD_PRIVKEY }}
+          ABUILD_PUBKEY: ${{ secrets.ABUILD_PUBKEY }}
+        run: |
+          WORK="$GITHUB_WORKSPACE/pmb-work"
+          mkdir -p ~/.config "$WORK/config_abuild" "$WORK/config_apk_keys"
+
+          printf '%s\n' "$ABUILD_PRIVKEY" > "$WORK/config_abuild/montana-ci.rsa"
+          printf '%s\n' "$ABUILD_PUBKEY"  > "$WORK/config_abuild/montana-ci.rsa.pub"
+          chmod 600 "$WORK/config_abuild/montana-ci.rsa"
+          cp "$WORK/config_abuild/montana-ci.rsa.pub" "$WORK/config_apk_keys/montana-ci.rsa.pub"
+
+          cat > "$WORK/config_abuild/abuild.conf" <<'EOF'
+          PACKAGER="Devon Openheim <devopenm@proton.me>"
+          PACKAGER_PRIVKEY="/mnt/pmbootstrap/abuild-config/montana-ci.rsa"
+          EOF
+
+          cat > ~/.config/pmbootstrap.cfg <<EOF
+          [pmbootstrap]
+          aports = $GITHUB_WORKSPACE/pmaports
+          work = $WORK
+          device = qcom-msm89x7
+          ui = phosh
+          jobs = $(nproc)
+          build_pkgs_on_install = False
+          ccache_size = 2G
+          EOF
+
+      - name: Build Wave 1 aarch64 packages
+        run: |
+          python3 "$GITHUB_WORKSPACE/pmbootstrap/pmbootstrap.py" -y build --arch=aarch64 \
+            linux-postmarketos-qcom-msm89x7 \
+            soc-qcom-msm89x7 \
+            device-qcom-msm89x7
+
+      - name: Stage signed APK repository for GitHub Pages
+        run: |
+          WORK="$GITHUB_WORKSPACE/pmb-work"
+          mkdir -p "$GITHUB_WORKSPACE/public"
+          cp -r "$WORK/packages/"* "$GITHUB_WORKSPACE/public/"
+          cp "$WORK/config_abuild/montana-ci.rsa.pub" "$GITHUB_WORKSPACE/public/montana-ci.rsa.pub"
+          ls -laR "$GITHUB_WORKSPACE/public"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
